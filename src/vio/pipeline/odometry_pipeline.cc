@@ -21,6 +21,11 @@
 #include <png.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <csetjmp>
 #include <cstdio>
 #include <filesystem>
@@ -28,6 +33,8 @@
 #include <future>
 #include <iomanip>
 #include <sstream>
+
+#include <opencv2/imgcodecs.hpp>
 
 namespace vio {
 namespace {
@@ -87,6 +94,15 @@ cv::Mat ReadGrayPng(const std::string& path) {
   return image;
 }
 
+// Grayscale image of a PNG (libpng) or JPEG (OpenCV, e.g. the original bytes of a compressed ROS image topic) file
+cv::Mat ReadImage(const fs::path& path) {
+  return path.extension() == ".png" ? ReadGrayPng(path.string()) : cv::imread(path.string(), cv::IMREAD_GRAYSCALE);
+}
+
+std::future<cv::Mat> ReadImageAsync(const fs::path& path) {
+  return std::async(std::launch::async, [path]() { return ReadImage(path); });
+}
+
 struct Dataset {
   std::vector<fs::path> images;
   std::vector<fs::path> images1;  // Stereo: camera-1 image of every camera-0 image (empty path: none)
@@ -94,12 +110,13 @@ struct Dataset {
   std::vector<ImuSample> imu;
 };
 
-// PNG files of a directory, sorted by name
+// PNG (or JPEG) files of a directory, sorted by name
 std::vector<fs::path> ListImages(const fs::path& directory) {
   std::vector<fs::path> images;
   std::error_code error;
   for (const auto& entry : fs::directory_iterator(directory, error)) {
-    if (entry.is_regular_file() && entry.path().extension() == ".png") {
+    const std::string ext = entry.path().extension().string();
+    if (entry.is_regular_file() && (ext == ".png" || ext == ".jpg" || ext == ".jpeg")) {
       images.push_back(entry.path());
     }
   }
@@ -221,8 +238,8 @@ std::string CalibrationText(const VisualInertialOdometryOptions& options, const 
 }  // namespace
 
 OdometryPipeline::OdometryPipeline(const VisualInertialOdometryOptions& options, const std::string& dataset_path,
-                                   const std::string& output_path)
-    : options_(options), dataset_path_(dataset_path), output_path_(output_path) {}
+                                   const std::string& output_path, const std::string& keyframe_path)
+    : options_(options), dataset_path_(dataset_path), output_path_(output_path), keyframe_path_(keyframe_path) {}
 
 void OdometryPipeline::AddCallback(CallbackType type, std::function<void()> callback) {
   callbacks_[type].push_back(std::move(callback));
@@ -252,43 +269,44 @@ bool OdometryPipeline::Run() {
     }
     out << std::fixed << std::setprecision(9) << std::unitbuf;
   }
-  odometry_ = std::make_unique<VisualInertialOdometry>(options_);
+  // Keyframes: TUM file (same pose convention and clock as the trajectory) and a CSV with the details
+  std::ofstream kf_out, kf_info;
+  if (!keyframe_path_.empty()) {
+    fs::path info_path = fs::path(keyframe_path_).replace_extension(".csv");
+    if (info_path == fs::path(keyframe_path_)) {
+      info_path += "_info.csv";
+    }
+    kf_out.open(keyframe_path_);
+    kf_info.open(info_path);
+    if (!kf_out || !kf_info) {
+      LOG_ERROR("Cannot open the keyframe outputs {} / {}", keyframe_path_, info_path.string());
+      return false;
+    }
+    kf_out << std::fixed << std::setprecision(9);
+    kf_info << std::setprecision(9);
+    // Pose: IMU in the world frame, Hamilton q_ItoG (as in the TUM files). Covariance: 6x6 row-major of the
+    // estimator's error state [theta (JPL orientation error), p_IinG]
+    kf_info << "image_index,image_file,image_timestamp,capture_time,p_x,p_y,p_z,q_x,q_y,q_z,q_w,num_observations";
+    for (int r = 0; r < 6; ++r) {
+      for (int c = 0; c < 6; ++c) {
+        kf_info << ",cov_" << r << c;
+      }
+    }
+    kf_info << '\n';
+  }
+  size_t kf_image = 0;  // Image of the next keyframe (keyframes leave the window in image order)
+  odometry_ =std::make_unique<VisualInertialOdometry>(options_);
   const Estimator& estimator = odometry_->estimator();
 
   RunTotals totals;
   int initialized_index = -1;
   size_t next_imu = 0;
   stop_ = false;
-
-  // The next image is decoded while this one is processed, as a camera driver delivers images
-  auto read_async = [](const std::vector<fs::path>& images, size_t i) {
-    return std::async(std::launch::async, ReadGrayPng, images[i].string());
-  };
   const bool stereo = !dataset.images1.empty();
-  std::future<cv::Mat> next_image = read_async(dataset.images, 0);
-  std::future<cv::Mat> next_image1 = stereo ? read_async(dataset.images1, 0) : std::future<cv::Mat>();
-  for (size_t i = 0; i < dataset.images.size() && !stop_; ++i) {
-    // A live system processes an image once the IMU has passed its capture time
+
+  // Processes image i once its IMU has been added; false if the odometry stopped
+  auto process_image = [&](size_t i, cv::Mat image, cv::Mat image1) {
     const double image_time = dataset.image_times[i];
-    while (next_imu < dataset.imu.size()) {
-      const ImuSample& sample = dataset.imu[next_imu++];
-      odometry_->AddImu(sample);
-      if (odometry_->ToCameraClock(sample.timestamp) > odometry_->CaptureTime(image_time)) {
-        break;
-      }
-    }
-    cv::Mat image = next_image.get();
-    cv::Mat image1 = stereo ? next_image1.get() : cv::Mat();
-    if (i + 1 < dataset.images.size()) {
-      next_image = read_async(dataset.images, i + 1);
-      if (stereo) {
-        next_image1 = read_async(dataset.images1, i + 1);
-      }
-    }
-    if (image.empty() || (stereo && image1.empty() && !dataset.images1[i].empty())) {
-      LOG_ERROR("Cannot read the image {}", (image.empty() ? dataset.images : dataset.images1)[i].string());
-      return false;
-    }
     if (image.cols != options_.camera.width || image.rows != options_.camera.height) {
       cv::resize(image, image, cv::Size(options_.camera.width, options_.camera.height));
     }
@@ -320,6 +338,26 @@ bool OdometryPipeline::Run() {
             << q_ItoG.y() << ' ' << q_ItoG.z() << ' ' << q_ItoG.w() << '\n';
       }
       if (estimator.marginalized_keyframe()) {
+        const Keyframe& kf = *estimator.marginalized_keyframe();
+        if (kf_out.is_open()) {
+          while (kf_image + 1 < dataset.image_times.size() && dataset.image_times[kf_image] < kf.timestamp - 1e-6) {
+            ++kf_image;
+          }
+          const Eigen::Quaterniond q(jpl::ToRotation(kf.q_GtoI).transpose());
+          const Eigen::Vector3d& p = kf.p_IinG;
+          kf_out << kf.capture_time << ' ' << p.x() << ' ' << p.y() << ' ' << p.z() << ' ' << q.x() << ' ' << q.y()
+                 << ' ' << q.z() << ' ' << q.w() << '\n';
+          kf_info << kf_image << ',' << dataset.images[kf_image].filename().string() << ',' << std::fixed
+                  << kf.timestamp << ',' << kf.capture_time << ',' << p.x() << ',' << p.y() << ',' << p.z() << ','
+                  << q.x() << ',' << q.y() << ',' << q.z() << ',' << q.w() << ',' << kf.observations.size()
+                  << std::defaultfloat;
+          for (int r = 0; r < 6; ++r) {
+            for (int c = 0; c < 6; ++c) {
+              kf_info << ',' << kf.covariance(r, c);
+            }
+          }
+          kf_info << '\n';
+        }
         Callback(kKeyframeCallback);
       }
       if (i % 100 == 0) {
@@ -331,6 +369,43 @@ bool OdometryPipeline::Run() {
       }
     }
     Callback(kFrameCallback);
+    return true;
+  };
+
+  if (realtime_speed_ > 0.0) {
+    if (!RunRealtime(dataset.imu, dataset.image_times, dataset.images, dataset.images1, &next_imu, process_image)) {
+      return false;
+    }
+  } else {
+    // The next image is decoded while this one is processed, as a camera driver delivers images
+    std::future<cv::Mat> next_image = ReadImageAsync(dataset.images[0]);
+    std::future<cv::Mat> next_image1 = stereo ? ReadImageAsync(dataset.images1[0]) : std::future<cv::Mat>();
+    for (size_t i = 0; i < dataset.images.size() && !stop_; ++i) {
+      // A live system processes an image once the IMU has passed its capture time
+      const double image_time = dataset.image_times[i];
+      while (next_imu < dataset.imu.size()) {
+        const ImuSample& sample = dataset.imu[next_imu++];
+        odometry_->AddImu(sample);
+        if (odometry_->ToCameraClock(sample.timestamp) > odometry_->CaptureTime(image_time)) {
+          break;
+        }
+      }
+      cv::Mat image = next_image.get();
+      cv::Mat image1 = stereo ? next_image1.get() : cv::Mat();
+      if (i + 1 < dataset.images.size()) {
+        next_image = ReadImageAsync(dataset.images[i + 1]);
+        if (stereo) {
+          next_image1 = ReadImageAsync(dataset.images1[i + 1]);
+        }
+      }
+      if (image.empty() || (stereo && image1.empty() && !dataset.images1[i].empty())) {
+        LOG_ERROR("Cannot read the image {}", (image.empty() ? dataset.images : dataset.images1)[i].string());
+        return false;
+      }
+      if (!process_image(i, image, image1)) {
+        return false;
+      }
+    }
   }
 
   const EstimatorStatistics& s = totals.sum;
@@ -367,6 +442,177 @@ bool OdometryPipeline::Run() {
     LOG_INFO("Calibration: {}", CalibrationText(options_, estimator));
   }
   return initialized_index >= 0;
+}
+
+bool OdometryPipeline::RunRealtime(const std::vector<ImuSample>& imu, const std::vector<double>& image_times,
+                                   const std::vector<fs::path>& images, const std::vector<fs::path>& images1,
+                                   size_t* next_imu, const std::function<bool(size_t, cv::Mat, cv::Mat)>& process) {
+  using Clock = std::chrono::steady_clock;
+  struct Frame {
+    size_t index = 0;
+    cv::Mat image, image1;
+  };
+  const size_t queue_size = static_cast<size_t>(std::max(1, realtime_queue_));
+  const double t0 = std::min(imu.front().timestamp, image_times.front());
+  const Clock::time_point wall_start = Clock::now();
+  // Wall time at which a measurement with data time t is published
+  auto due = [&](double t) {
+    return wall_start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>((t - t0) / realtime_speed_));
+  };
+
+  std::mutex mutex;
+  std::condition_variable changed;
+  size_t imu_published = 0;   // IMU samples [0, imu_published) have been published
+  std::deque<size_t> arrived;  // Published images not yet decoded (subscriber queue)
+  std::deque<Frame> frames;    // Decoded images not yet processed (estimator input queue)
+  bool reader_done = false, decoder_done = false, abort = false;
+  size_t dropped_arrived = 0, dropped_decoded = 0;
+  double reader_max_lateness = 0.0;
+
+  // Reader: publishes the IMU samples and images in time order, each when its time stamp is due
+  std::thread reader([&] {
+    size_t k = 0, i = 0;
+    while (k < imu.size() || i < images.size()) {
+      const bool next_is_imu = k < imu.size() && (i >= images.size() || imu[k].timestamp <= image_times[i]);
+      const Clock::time_point when = due(next_is_imu ? imu[k].timestamp : image_times[i]);
+      std::this_thread::sleep_until(when);
+      const double lateness = std::chrono::duration<double>(Clock::now() - when).count();
+      std::lock_guard<std::mutex> lock(mutex);
+      if (abort) {
+        break;
+      }
+      reader_max_lateness = std::max(reader_max_lateness, lateness);
+      if (next_is_imu) {
+        imu_published = ++k;
+      } else {
+        if (arrived.size() >= queue_size) {
+          arrived.pop_front();
+          ++dropped_arrived;
+        }
+        arrived.push_back(i++);
+      }
+      changed.notify_all();
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    reader_done = true;
+    changed.notify_all();
+  });
+
+  // Decoder: decodes (and scales) each published image, as an image subscriber callback does
+  std::thread decoder([&] {
+    while (true) {
+      size_t i;
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [&] { return abort || !arrived.empty() || reader_done; });
+        if (abort || arrived.empty()) {
+          break;
+        }
+        i = arrived.front();
+        arrived.pop_front();
+      }
+      Frame frame;
+      frame.index = i;
+      frame.image = ReadImage(images[i]);
+      if (!images1.empty() && !images1[i].empty()) {
+        frame.image1 = ReadImage(images1[i]);
+      }
+      if (!frame.image.empty() &&
+          (frame.image.cols != options_.camera.width || frame.image.rows != options_.camera.height)) {
+        cv::resize(frame.image, frame.image, cv::Size(options_.camera.width, options_.camera.height));
+      }
+      if (!frame.image1.empty() &&
+          (frame.image1.cols != options_.camera1.width || frame.image1.rows != options_.camera1.height)) {
+        cv::resize(frame.image1, frame.image1, cv::Size(options_.camera1.width, options_.camera1.height));
+      }
+      std::lock_guard<std::mutex> lock(mutex);
+      if (frames.size() >= queue_size) {
+        frames.pop_front();
+        ++dropped_decoded;
+      }
+      frames.push_back(std::move(frame));
+      changed.notify_all();
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    decoder_done = true;
+    changed.notify_all();
+  });
+
+  auto shutdown = [&] {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      abort = true;
+      changed.notify_all();
+    }
+    reader.join();
+    decoder.join();
+  };
+
+  LOG_INFO("Real-time playback at speed {} (input queue {}, oldest image dropped)", realtime_speed_, queue_size);
+  std::vector<double> latencies;  // Publication of an image to the end of its processing [s]
+  bool ok = true;
+  while (!stop_) {
+    Frame frame;
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      changed.wait(lock, [&] { return !frames.empty() || decoder_done; });
+      if (frames.empty()) {
+        break;
+      }
+      frame = std::move(frames.front());
+      frames.pop_front();
+    }
+    // Wait for the IMU to pass the capture time, as in the offline loop
+    const double image_time = image_times[frame.index];
+    bool passed = false;
+    while (!passed) {
+      size_t available;
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [&] { return *next_imu < imu_published || reader_done; });
+        available = imu_published;
+      }
+      if (*next_imu >= available) {
+        break;  // No more IMU
+      }
+      while (*next_imu < available && !passed) {
+        const ImuSample& sample = imu[(*next_imu)++];
+        odometry_->AddImu(sample);
+        passed = odometry_->ToCameraClock(sample.timestamp) > odometry_->CaptureTime(image_time);
+      }
+    }
+    if (frame.image.empty() || (!images1.empty() && frame.image1.empty() && !images1[frame.index].empty())) {
+      LOG_ERROR("Cannot read the image {}", (frame.image.empty() ? images : images1)[frame.index].string());
+      ok = false;
+      break;
+    }
+    if (!process(frame.index, frame.image, frame.image1)) {
+      ok = false;
+      break;
+    }
+    latencies.push_back(std::chrono::duration<double>(Clock::now() - due(image_time)).count());
+  }
+  shutdown();
+
+  const size_t dropped = dropped_arrived + dropped_decoded;
+  std::vector<double> sorted = latencies;
+  std::sort(sorted.begin(), sorted.end());
+  auto percentile = [&](double q) {
+    return sorted.empty() ? 0.0 : 1000.0 * sorted[std::min(sorted.size() - 1, static_cast<size_t>(q * sorted.size()))];
+  };
+  double mean = 0.0;
+  for (double l : latencies) {
+    mean += l;
+  }
+  mean = latencies.empty() ? 0.0 : 1000.0 * mean / latencies.size();
+  LOG_INFO("real-time playback (speed {}, queue {}): {} images, {} processed, {} dropped ({:.1f}%: {} before decoding, "
+           "{} before the estimator); latency publish->pose mean {:.1f} ms, median {:.1f}, p95 {:.1f}, max {:.1f} ms; "
+           "reader max lateness {:.1f} ms",
+           realtime_speed_, queue_size, images.size(), latencies.size(), dropped,
+           100.0 * dropped / std::max<size_t>(1, images.size()), dropped_arrived, dropped_decoded, mean,
+           percentile(0.5), percentile(0.95), sorted.empty() ? 0.0 : 1000.0 * sorted.back(),
+           1000.0 * reader_max_lateness);
+  return ok;
 }
 
 }  // namespace vio

@@ -30,6 +30,10 @@ struct Rig {
   double clock_offset = 0.0;          // IMU clock minus camera clock: t_imu = t_cam + clock_offset [s] (fixed)
   double time_offset = 0.0;           // Exposure of sensor 0 minus the image time stamp, on the IMU clock [s]
   double sensor_time_offset = 0.0;    // Exposure of sensor 1 minus the exposure of sensor 0 [s]
+  // Sensor-1 (back lens) centre in the camera frame [m] (fixed). Zero: both lenses share the camera centre (a
+  // stitched 360 image treated as central). Non-zero: rays of sensor 1 are measured from this point, e.g. for two
+  // fisheyes some cm apart stitched with the camera frame at the front lens.
+  Eigen::Vector3d p_S1inC = Eigen::Vector3d::Zero();
   Eigen::Matrix3d R_C0toC1 = Eigen::Matrix3d::Identity();  // Stereo: rotation camera 0 -> camera 1 (fixed)
   Eigen::Vector3d p_C0inC1 = Eigen::Vector3d::Zero();      // Stereo: camera-0 center in the camera-1 frame [m] (fixed)
 };

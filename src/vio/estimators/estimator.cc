@@ -542,7 +542,10 @@ std::vector<PixelObservation> Estimator::PredictLandmarks(Timestamp timestamp, E
   *R_GtoC = rig_.R_ItoC * R_GtoI;
   for (const auto& entry : landmarks_) {
     const Eigen::Vector3d p_FinI = R_GtoI * (LandmarkPosition(entry.second, entry.second.theta) - p_IinG);
-    const Eigen::Vector3d p_FinC = rig_.R_ItoC * p_FinI + rig_.p_IinC;
+    Eigen::Vector3d p_FinC = rig_.R_ItoC * p_FinI + rig_.p_IinC;
+    if (camera_.SensorOf(p_FinC) == 1) {
+      p_FinC -= rig_.p_S1inC;  // seen by the back lens from its own centre
+    }
     if (p_FinC.norm() > 1e-6) {
       predicted.push_back({entry.first, camera_.Project(p_FinC)});
     }

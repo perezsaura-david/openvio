@@ -32,13 +32,15 @@ namespace {
 
 void PrintUsage() {
   std::cout << "Usage:\n"
-               "  vio odometry --dataset_path DIR --config_path FILE [--output_path FILE] [--section.key=value ...]\n"
+               "  vio odometry --dataset_path DIR --config_path FILE [--output_path FILE] [--keyframe_path FILE]\n"
+               "               [--realtime_speed S [--realtime_queue N]] [--section.key=value ...]\n"
                "  vio gui --dataset_path DIR --config_path FILE [--output_path FILE] [--shots_path DIR] "
                "[--exit_at_end] [--section.key=value ...]\n"
                "\n"
                "  DIR holds images/ (or panocam/), cam_timestamps.txt, imu_data.csv (and gt.txt for the gui).\n"
                "  FILE (output) receives the trajectory in TUM format. --section.key=value overrides one option of\n"
-               "  the config file, e.g. --estimator.max_landmarks=150.\n";
+               "  the config file, e.g. --estimator.max_landmarks=150. --realtime_speed replays the data paced by its\n"
+               "  time stamps (1: real time) into an input queue of N images (default 2), dropping the oldest.\n";
 }
 
 // Command-line arguments: the tool's own flags and the option overrides (keys with a dot)
@@ -96,7 +98,13 @@ int RunOdometry(const Arguments& arguments) {
   if (!ReadOptions(arguments, &options)) {
     return 2;
   }
-  vio::OdometryPipeline pipeline(options.odometry, Flag(arguments, "dataset_path"), Flag(arguments, "output_path"));
+  vio::OdometryPipeline pipeline(options.odometry, Flag(arguments, "dataset_path"), Flag(arguments, "output_path"),
+                                 Flag(arguments, "keyframe_path"));
+  const std::string realtime_speed = Flag(arguments, "realtime_speed");
+  if (!realtime_speed.empty()) {
+    const std::string queue = Flag(arguments, "realtime_queue");
+    pipeline.SetRealtime(std::stod(realtime_speed), queue.empty() ? 2 : std::stoi(queue));
+  }
   return pipeline.Run() ? 0 : 1;
 }
 

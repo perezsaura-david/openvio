@@ -197,6 +197,7 @@ bool ConfigLoader::Read(const std::string& path, const std::vector<std::string>&
   o.rig.R_ItoC = T_IfromC.block<3, 3>(0, 0).transpose();
   o.rig.p_IinC = -o.rig.R_ItoC * T_IfromC.block<3, 1>(0, 3);
   reader.Read("rig.clock_offset", &o.rig.clock_offset);
+  reader.Read("rig.sensor1_position", &o.rig.p_S1inC);
 
   // Stereo: a second camera with its own model and imu_from_camera1 (the IMU frame is shared, so the pair is fixed:
   // p_C1 = R_C0toC1 p_C0 + p_C0inC1 with R_C0toC1 = R_ItoC1 R_ItoC0^T, p_C0inC1 = p_IinC1 - R_C0toC1 p_IinC0)

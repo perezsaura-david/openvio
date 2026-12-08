@@ -23,6 +23,7 @@
 
 #include <opencv2/core.hpp>
 
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -43,9 +44,11 @@ class OdometryPipeline {
    * @param options Odometry options
    * @param dataset_path Dataset folder
    * @param output_path Trajectory file (TUM format); empty: none
+   * @param keyframe_path Keyframe trajectory file (TUM format, final poses of the clones leaving the window), plus a
+   *                      CSV with the same name and extension .csv (image, covariance, ...); empty: none
    */
   OdometryPipeline(const VisualInertialOdometryOptions& options, const std::string& dataset_path,
-                   const std::string& output_path);
+                   const std::string& output_path, const std::string& keyframe_path = std::string());
 
   void AddCallback(CallbackType type, std::function<void()> callback);
 
@@ -54,6 +57,17 @@ class OdometryPipeline {
    * @return false if the dataset cannot be read, the estimator stopped or it never initialized
    */
   bool Run();
+
+  /**
+   * @brief Real-time playback: a reader thread publishes the IMU samples and images when their time stamps are due
+   *        (scaled by 1/speed), a decoder thread decodes the images as a subscriber would, and the estimator takes
+   *        the images from an input queue of queue_size, dropping the oldest when it falls behind
+   * @param speed Playback speed (1: real time); <= 0: off, every image is processed (default)
+   */
+  void SetRealtime(double speed, int queue_size = 2) {
+    realtime_speed_ = speed;
+    realtime_queue_ = queue_size;
+  }
 
   // Ask Run() to stop after the current image (e.g. from a callback)
   void Stop() { stop_ = true; }
@@ -65,14 +79,21 @@ class OdometryPipeline {
 
  private:
   void Callback(CallbackType type) const;
+  bool RunRealtime(const std::vector<ImuSample>& imu, const std::vector<double>& image_times,
+                   const std::vector<std::filesystem::path>& images,
+                   const std::vector<std::filesystem::path>& images1, size_t* next_imu,
+                   const std::function<bool(size_t, cv::Mat, cv::Mat)>& process);
 
   VisualInertialOdometryOptions options_;
   std::string dataset_path_;
   std::string output_path_;
+  std::string keyframe_path_;
   std::map<CallbackType, std::vector<std::function<void()>>> callbacks_;
   std::unique_ptr<VisualInertialOdometry> odometry_;
   cv::Mat image_;
   bool stop_ = false;
+  double realtime_speed_ = 0.0;
+  int realtime_queue_ = 2;
 };
 
 }  // namespace vio

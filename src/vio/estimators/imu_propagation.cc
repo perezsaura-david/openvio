@@ -322,6 +322,9 @@ const Estimator::SensorMotion* Estimator::SensorPose(size_t c, const Eigen::Vect
   const SensorMotion& motion = SensorOneMotion(c);
   R_GtoI = motion.R_back_to_front.transpose() * R_GtoI;
   p_IinG += clone.v * rig_.sensor_time_offset;
+  // Back-lens centre off the camera centre: moving the IMU by R_ItoG R_CtoI p_S1inC puts the camera centre there.
+  // Its orientation derivative (~ the lens offset times the rotation error) is left out of the Jacobians.
+  p_IinG += R_GtoI.transpose() * (rig_.R_ItoC.transpose() * rig_.p_S1inC);
   return &motion;
 }
 
